@@ -566,8 +566,21 @@ impl EncoderScratchGpu {
             });
         let axpy = axpy_cached.pipeline;
         let axpy_layout = axpy_cached.layout;
-        let attn_softmax_smem = if gpu.dev().limits().max_compute_workgroup_storage_size
-            >= ATTN_SOFTMAX_SMEM_BYTES
+        // Apple GPUs put only one 17 KiB smem-softmax workgroup per core, which
+        // measured ~2x slower than the 1 KiB global-memory kernel on an M4.
+        // Metal therefore defaults to `attn_softmax.wgsl`; every other backend
+        // keeps the shared-memory variant. `FSP_ATTN_SOFTMAX=global|smem`
+        // overrides either default.
+        let softmax_mode = std::env::var("FSP_ATTN_SOFTMAX").unwrap_or_default();
+        let use_smem_softmax = if softmax_mode.eq_ignore_ascii_case("smem") {
+            true
+        } else if softmax_mode.eq_ignore_ascii_case("global") {
+            false
+        } else {
+            !gpu.is_metal()
+        };
+        let attn_softmax_smem = if use_smem_softmax
+            && gpu.dev().limits().max_compute_workgroup_storage_size >= ATTN_SOFTMAX_SMEM_BYTES
         {
             let device = gpu.dev();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

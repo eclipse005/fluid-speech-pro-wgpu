@@ -318,13 +318,18 @@ fn gpu_gemm_command() -> Result<()> {
         let (ov4, dv4) = gpu.gemm_bench_mode(&a, &w, m, n, k, reps, Some(true))?;
         let (oa, da) = gpu.gemm_bench_mode(&a, &w, m, n, k, reps, None)?;
 
-        let mut err = 0.0f32;
-        for i in 0..o64.len() {
-            err = err.max((o64[i] - ov4[i]).abs()).max((o64[i] - oa[i]).abs());
-        }
+        let gap = |x: &[f32], y: &[f32]| {
+            x.iter()
+                .zip(y)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let d64v4 = gap(&o64, &ov4);
+        let d64auto = gap(&o64, &oa);
+        let dv4auto = gap(&ov4, &oa);
         let flops = 2.0 * (m * n * k) as f64 / 1e12;
         println!(
-            "{m:4}x{n:4}x{k:4}  {:7.2} {:7.2} {:7.2}  maxdiff={err:.1e}",
+            "{m:4}x{n:4}x{k:4}  {:7.2} {:7.2} {:7.2}  64-v4={d64v4:.1e} 64-auto={d64auto:.1e} v4-auto={dv4auto:.1e}",
             flops / d64.as_secs_f64(),
             flops / dv4.as_secs_f64(),
             flops / da.as_secs_f64(),

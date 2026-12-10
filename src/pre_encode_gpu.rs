@@ -24,10 +24,6 @@ const DW_CONV_SHADER: &str = include_str!("pre_dw_conv.wgsl");
 const BIAS_ACT_SHADER: &str = include_str!("pre_bias_act.wgsl");
 const TRANSPOSE_SHADER: &str = include_str!("pre_transpose_bias_relu.wgsl");
 
-/// Tile sizes mirrored from `gemm.wgsl`.
-const BM: u32 = 64;
-const BN: u32 = 64;
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Conv2dParams {
@@ -773,7 +769,12 @@ impl PreEncodeGpu {
             }),
         );
 
-        let (gemm_pipeline, _) = self.gpu.gemm_pipeline();
+        // The three pointwise projections share the GEMM family the adapter chose;
+        // on Metal that is the row-major ladder, elsewhere `v4`/64x64 as before.
+        let (p3, gx3, gy3) = self.gpu.gemm_dispatch(m3, CHANNELS, CHANNELS);
+        let (p6, gx6, gy6) = self.gpu.gemm_dispatch(m6, CHANNELS, CHANNELS);
+        let (p_out, gx_out, gy_out) =
+            self.gpu.gemm_dispatch(valid4, D_MODEL, CHANNELS * 16);
         let mut encoder = self.gpu.encoder("pre_encode");
         dispatch(
             &mut encoder,
@@ -794,10 +795,10 @@ impl PreEncodeGpu {
         dispatch(
             &mut encoder,
             "pre_conv3_gemm",
-            gemm_pipeline,
+            p3,
             &scratch.bg_gemm3,
-            (m3 as u32).div_ceil(self.gpu.tile().bm),
-            (CHANNELS as u32).div_ceil(self.gpu.tile().bn),
+            gx3,
+            gy3,
         );
         dispatch(
             &mut encoder,
@@ -818,10 +819,10 @@ impl PreEncodeGpu {
         dispatch(
             &mut encoder,
             "pre_conv6_gemm",
-            gemm_pipeline,
+            p6,
             &scratch.bg_gemm6,
-            (m6 as u32).div_ceil(self.gpu.tile().bm),
-            (CHANNELS as u32).div_ceil(self.gpu.tile().bn),
+            gx6,
+            gy6,
         );
         dispatch(
             &mut encoder,
@@ -834,10 +835,10 @@ impl PreEncodeGpu {
         dispatch(
             &mut encoder,
             "pre_out_gemm",
-            gemm_pipeline,
+            p_out,
             &scratch.bg_gemm_out,
-            (valid4 as u32).div_ceil(BM),
-            (D_MODEL as u32).div_ceil(BN),
+            gx_out,
+            gy_out,
         );
         dispatch(
             &mut encoder,

@@ -221,6 +221,268 @@ fn gemm_v4_wgsl() -> String {
     s
 }
 
+/// A generated row-major f32 GEMM tile.
+///
+/// `gemm.wgsl` is the portable 64x64 kernel: row-major staging, but double-buffered
+/// at 20 KiB per workgroup and with a shared-memory transpose epilogue. On Apple
+/// GPUs a 20 KiB tile allows only one workgroup per 32 KiB core; the row-major
+/// tiles here are single-buffered (8-16 KiB), own `tm x tn` outputs per thread, and
+/// write `C` as scalar `f32` so no epilogue transpose is needed.
+///
+/// The arithmetic is deliberately identical to `gemm.wgsl`: every output walks
+/// `k` in the same 16-wide stages and accumulates `dot(vec4, vec4)` in the same
+/// order, so switching tiles does not change the numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowTile {
+    /// Output rows per workgroup.
+    pub bm: u32,
+    /// Output columns per workgroup.
+    pub bn: u32,
+    /// Reduction depth per stage.
+    pub bk: u32,
+    /// Output rows per thread.
+    pub tm: u32,
+    /// Output columns per thread (always 4: one `vec4` accumulator).
+    pub tn: u32,
+    /// Widen every staged row by one `vec4` to break shared-memory bank aliasing.
+    pub pad: bool,
+}
+
+impl RowTile {
+    /// The `M`- or `N`-short tile: 64x64, 4x4 per thread, 8 KiB.
+    pub const SMALL: Self = Self {
+        bm: 64,
+        bn: 64,
+        bk: 16,
+        tm: 4,
+        tn: 4,
+        pad: false,
+    };
+    /// 128x64, 8x4 per thread, 12 KiB.
+    pub const TALL: Self = Self {
+        bm: 128,
+        bn: 64,
+        bk: 16,
+        tm: 8,
+        tn: 4,
+        pad: false,
+    };
+    /// 192x64, 12x4 per thread, 16 KiB. Kept as an experiment: it reduces the
+    /// 179-frame padding to 7%, but its 48 live accumulators spill on the
+    /// f32/`dot` path and it measured slower than [`Self::TALL`] on every fluid
+    /// shape (14 s, 60 s, 220 s). Not in the default ladder.
+    pub const ROW192: Self = Self {
+        bm: 192,
+        bn: 64,
+        bk: 16,
+        tm: 12,
+        tn: 4,
+        pad: false,
+    };
+    /// Default ladder, fastest first. On fluid's f32/`dot` kernel the `tall`
+    /// 8x4 tile beats both the 12x4 `row192` and the 4x4 `small` tile once the
+    /// batch is larger than one 64-row tile.
+    pub const LADDER: [Self; 2] = [Self::TALL, Self::SMALL];
+
+    /// Threads in one workgroup.
+    pub fn threads(self) -> u32 {
+        (self.bm / self.tm) * (self.bn / self.tn)
+    }
+
+    /// `vec4<f32>` chunks along `k` in one staged row.
+    pub fn k4(self) -> u32 {
+        self.bk / 4
+    }
+
+    /// `vec4<f32>` slots of one staged row, padding included.
+    pub fn stride(self) -> u32 {
+        if self.pad { self.k4() + 1 } else { self.k4() }
+    }
+
+    /// Workgroup storage this tile needs.
+    pub fn storage_bytes(self) -> u32 {
+        (self.bm + self.bn) * self.stride() * 16
+    }
+
+    /// Pipeline label and diagnostics name.
+    pub fn label(self) -> &'static str {
+        match (self.bm, self.bn) {
+            (192, 64) => "gemm_row_192x64",
+            (128, 64) => "gemm_row_128x64",
+            (64, 64) => "gemm_row_64x64",
+            _ => "gemm_row",
+        }
+    }
+
+    /// Rejects shapes the generator cannot emit correctly.
+    fn validate(self) {
+        assert_eq!(self.bk, 16, "row tiles use BK=16");
+        assert_eq!(self.tn, 4, "row tiles own four columns per thread");
+        assert_eq!(self.bm % self.tm, 0, "bm must divide by tm");
+        assert_eq!(self.bn % self.tn, 0, "bn must divide by tn");
+        assert_eq!(self.bm / self.tm, 16, "16 row groups");
+        assert_eq!(self.bn / self.tn, 16, "16 column groups");
+        assert_eq!(self.threads(), 256, "one 256-thread workgroup");
+        // The A staging hands out `ceil(bm*k4/threads)` rounds of `threads` slots;
+        // a `bm*k4` that does not divide evenly writes past the A tile and races the
+        // B stores (the exact failure a 96x64 probe hit).
+        assert_eq!(
+            (self.bm * self.k4()) % self.threads(),
+            0,
+            "{}: bm * k4 must be a multiple of {}",
+            self.label(),
+            self.threads()
+        );
+    }
+}
+
+/// Parses `FSP_GEMM_ROW_TILE` (`row192`, `tall`, `small`, or the `BMxBN` spelling).
+fn row_tile_from_env() -> Option<RowTile> {
+    let raw = std::env::var("FSP_GEMM_ROW_TILE").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "row192" | "192x64" | "gemm_row_192x64" => Some(RowTile::ROW192),
+        "tall" | "128x64" | "gemm_row_128x64" => Some(RowTile::TALL),
+        "small" | "64x64" | "gemm_row_64x64" => Some(RowTile::SMALL),
+        _ => None,
+    }
+}
+
+/// Picks a tile from the default `[TALL, SMALL]` ladder.
+///
+/// The `tall` tile's 8x4 register block is about twice the per-element
+/// throughput of `small`'s 4x4 block, and both pad the 64-column axis the same
+/// way. It therefore wins once the batch fills more than one 64-row tile, even
+/// when it rounds `M` up to the next 128 (e.g. 179 -> 256); only a batch that
+/// fits one 64-row tile keeps `small`. This is deliberately not the
+/// padding-only rule the sibling Cohere port uses: its 12x4 `row192` tile wins
+/// on BF16/`fma`, while fluid's f32/`dot` code spills that register block and
+/// measures slower at every encoder length.
+fn pick_row_tile_index(tiles: &[RowTile], m: usize, _n: usize) -> usize {
+    if tiles.is_empty() {
+        return 0;
+    }
+    if m > 64 {
+        0
+    } else {
+        tiles.len() - 1
+    }
+}
+
+/// Emits the row-major WGSL for one tile.
+fn gemm_row_wgsl(tile: RowTile) -> String {
+    tile.validate();
+    let (bm, bn, bk, tm, tn) = (tile.bm, tile.bn, tile.bk, tile.tm, tile.tn);
+    let k4 = tile.k4();
+    let stride = tile.stride();
+    let threads = tile.threads();
+    let a_reads = (bm * k4) / threads;
+    let b_reads = (bn * k4).div_ceil(threads);
+    let weight_slots = bn * k4;
+    let comp = ["x", "y", "z", "w"];
+    let mut s = String::with_capacity(16_384);
+
+    s.push_str("// Generated row-major f32 GEMM (fluid-speech-pro-wgpu).\n");
+    s.push_str("// C[m,n] = A[m,k] @ W[n,k]^T; `k` accumulates in the same order as gemm.wgsl.\n");
+    s.push_str("struct Dims { m: u32, n: u32, k: u32, _pad: u32 };\n");
+    s.push_str("@group(0) @binding(0) var<uniform> dims: Dims;\n");
+    s.push_str("@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;\n");
+    s.push_str("@group(0) @binding(2) var<storage, read> w: array<vec4<f32>>;\n");
+    s.push_str("@group(0) @binding(3) var<storage, read_write> c: array<f32>;\n");
+    s.push_str(&format!(
+        "const BM: u32 = {bm}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\n"
+    ));
+    s.push_str(&format!(
+        "const K4: u32 = {k4}u;\nconst STRIDE: u32 = {stride}u;\n"
+    ));
+    s.push_str(&format!(
+        "var<workgroup> tile_a: array<vec4<f32>, {}>;\n",
+        bm * stride
+    ));
+    s.push_str(&format!(
+        "var<workgroup> tile_w: array<vec4<f32>, {}>;\n",
+        bn * stride
+    ));
+    s.push_str(
+        "@compute @workgroup_size(16, 16, 1)\nfn main(\n    @builtin(workgroup_id) block: vec3<u32>,\n    @builtin(local_invocation_id) local: vec3<u32>,\n) {\n",
+    );
+    s.push_str("    let m = dims.m; let n = dims.n; let k = dims.k;\n");
+    s.push_str("    let stride_k4 = k / 4u;\n");
+    s.push_str("    let row_base = block.x * BM;\n    let col_base = block.y * BN;\n");
+    s.push_str("    let tx = local.x; let ty = local.y;\n    let lane = ty * 16u + tx;\n");
+
+    // Stage 0 staging.
+    s.push_str("    {\n");
+    for r in 0..a_reads {
+        s.push_str(&format!(
+            "        {{\n            let slot = lane + {}u;\n            let a_row = slot / K4;\n            let a_k = slot % K4;\n            var av = vec4<f32>(0.0);\n            if (row_base + a_row < m && a_k < stride_k4) {{\n                av = a[(row_base + a_row) * stride_k4 + a_k];\n            }}\n            tile_a[a_row * STRIDE + a_k] = av;\n        }}\n",
+            256 * r
+        ));
+    }
+    for r in 0..b_reads {
+        s.push_str(&format!(
+            "        {{\n            let slot = lane + {}u;\n            if (slot < {weight_slots}u) {{\n                let w_col = slot / K4;\n                let w_k = slot % K4;\n                var wv = vec4<f32>(0.0);\n                if (col_base + w_col < n && w_k < stride_k4) {{\n                    wv = w[(col_base + w_col) * stride_k4 + w_k];\n                }}\n                tile_w[w_col * STRIDE + w_k] = wv;\n            }}\n        }}\n",
+            256 * r
+        ));
+    }
+    s.push_str("    }\n    workgroupBarrier();\n");
+
+    for i in 0..tm {
+        s.push_str(&format!("    var c{i} = vec4<f32>(0.0);\n"));
+    }
+    s.push_str("    let stages = (k + BK - 1u) / BK;\n");
+    s.push_str("    for (var stage = 0u; stage < stages; stage = stage + 1u) {\n");
+    s.push_str("        for (var kk = 0u; kk < K4; kk = kk + 1u) {\n");
+    for i in 0..tm {
+        s.push_str(&format!(
+            "            let a{i} = tile_a[(ty * {tm}u + {i}u) * STRIDE + kk];\n"
+        ));
+    }
+    for j in 0..tn {
+        s.push_str(&format!(
+            "            let w{j} = tile_w[(tx + {col}u) * STRIDE + kk];\n",
+            col = 16 * j
+        ));
+    }
+    for i in 0..tm {
+        let dots: Vec<String> = (0..tn).map(|j| format!("dot(a{i}, w{j})")).collect();
+        s.push_str(&format!(
+            "            c{i} += vec4<f32>({});\n",
+            dots.join(", ")
+        ));
+    }
+    s.push_str("        }\n        workgroupBarrier();\n        if (stage + 1u < stages) {\n");
+    for r in 0..a_reads {
+        s.push_str(&format!(
+            "            {{\n                let slot = lane + {}u;\n                let a_row = slot / K4;\n                let a_k = slot % K4;\n                var av = vec4<f32>(0.0);\n                if (row_base + a_row < m && ((stage + 1u) * K4 + a_k) < stride_k4) {{\n                    av = a[(row_base + a_row) * stride_k4 + (stage + 1u) * K4 + a_k];\n                }}\n                tile_a[a_row * STRIDE + a_k] = av;\n            }}\n",
+            256 * r
+        ));
+    }
+    for r in 0..b_reads {
+        s.push_str(&format!(
+            "            {{\n                let slot = lane + {}u;\n                if (slot < {weight_slots}u) {{\n                    let w_col = slot / K4;\n                    let w_k = slot % K4;\n                    var wv = vec4<f32>(0.0);\n                    if (col_base + w_col < n && ((stage + 1u) * K4 + w_k) < stride_k4) {{\n                        wv = w[(col_base + w_col) * stride_k4 + (stage + 1u) * K4 + w_k];\n                    }}\n                    tile_w[w_col * STRIDE + w_k] = wv;\n                }}\n            }}\n",
+            256 * r
+        ));
+    }
+    s.push_str("        }\n        workgroupBarrier();\n    }\n");
+
+    // Scalar epilogue: `C` is `array<f32>`; no shared-memory transpose is needed.
+    for i in 0..tm {
+        s.push_str(&format!(
+            "    {{\n        let row = row_base + ty * {tm}u + {i}u;\n        if (row < m) {{\n            let off = row * n;\n"
+        ));
+        for j in 0..tn {
+            s.push_str(&format!(
+                "            {{\n                let col = col_base + tx + {col}u;\n                if (col < n) {{ c[off + col] = c{i}.{comp}; }}\n            }}\n",
+                col = 16 * j,
+                comp = comp[j as usize]
+            ));
+        }
+        s.push_str("        }\n    }\n");
+    }
+    s.push_str("}\n");
+    s
+}
+
 /// Per-adapter, per-driver Vulkan/DX12 shader pipeline cache path (driver shader binaries
 /// only — never model weights).
 fn pipeline_cache_path(info: &wgpu::AdapterInfo) -> Option<std::path::PathBuf> {
@@ -660,6 +922,16 @@ pub struct GpuGemm {
     pipeline_cache_path: Option<std::path::PathBuf>,
     pipeline: wgpu::ComputePipeline,
     pipeline_v4: wgpu::ComputePipeline,
+    /// The adapter's backend (Metal is the one where the row-major ladder and
+    /// the global-memory attention softmax measure faster).
+    metal: bool,
+    /// True when the row-major ladder is the active GEMM family (Metal by default).
+    row_major: bool,
+    /// Compiled row-major tiles, fastest first, filtered by the adapter's limit.
+    row_tiles: Vec<RowTile>,
+    row_pipelines: Vec<wgpu::ComputePipeline>,
+    /// `FSP_GEMM_ROW_TILE` override, resolved once at open.
+    row_tile_override: Option<RowTile>,
     layout: wgpu::BindGroupLayout,
     layer_norm: wgpu::ComputePipeline,
     layer_norm_layout: wgpu::BindGroupLayout,
@@ -693,6 +965,7 @@ impl GpuGemm {
         let info = adapter.get_info();
         let features = adapter.features();
         let limits = adapter.limits();
+        let max_workgroup_storage = limits.max_compute_workgroup_storage_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("fluid-speech-pro"),
             required_features: features & wgpu::Features::PIPELINE_CACHE,
@@ -725,6 +998,17 @@ impl GpuGemm {
         let tile_env = Tile::from_env();
         let tile_override = tile_env.is_some();
         let tile = tile_env.unwrap_or(DEFAULT_TILE);
+        // Metal is the one backend where the portable k-major/v4 ladder is the
+        // wrong family; the row-major tiles are 4-5x faster (and the v4 kernel
+        // is numerically wrong there). The family owns that choice;
+        // `FSP_GEMM_TILE` only selects a shape inside the legacy family.
+        let family = std::env::var("FSP_GEMM_FAMILY").ok();
+        let row_major = match family.as_deref() {
+            Some("row") => true,
+            Some("kmajor") => false,
+            _ => info.backend == wgpu::Backend::Metal,
+        };
+        let row_tile_override = row_tile_from_env();
         let gemm_source = SHADER
             .replace("{{BM}}", &format!("{}u", tile.bm))
             .replace("{{BN}}", &format!("{}u", tile.bn))
@@ -837,6 +1121,31 @@ impl GpuGemm {
             )
         });
 
+        let mut row_tiles = Vec::new();
+        let mut row_pipelines = Vec::new();
+        if row_major {
+            // The default ladder is [TALL, SMALL]; a `FSP_GEMM_ROW_TILE` override
+            // (notably the experimental `row192`) is compiled only on request.
+            let mut candidates = RowTile::LADDER.to_vec();
+            if let Some(tile) = row_tile_override
+                && !candidates.contains(&tile)
+            {
+                candidates.push(tile);
+            }
+            for tile in candidates {
+                if tile.storage_bytes() > max_workgroup_storage {
+                    continue;
+                }
+                let source = gemm_row_wgsl(tile);
+                row_tiles.push(tile);
+                row_pipelines.push(compile(tile.label(), &source, &pipeline_layout));
+            }
+        }
+        // An adapter below the smallest row-major tile's budget keeps the portable
+        // pipeline; `gemm_dispatch` also checks the vectors, so a stale flag can
+        // never select a missing pipeline.
+        let row_major = row_major && !row_pipelines.is_empty();
+
         Ok(Self {
             tile,
             tile_override,
@@ -846,6 +1155,11 @@ impl GpuGemm {
             pipeline_cache_path,
             pipeline,
             pipeline_v4,
+            metal: info.backend == wgpu::Backend::Metal,
+            row_major,
+            row_tiles,
+            row_pipelines,
+            row_tile_override,
             layout,
             layer_norm,
             layer_norm_layout,
@@ -866,6 +1180,13 @@ impl GpuGemm {
     /// The tile shape this instance was built with, for callers that size dispatches.
     pub fn tile(&self) -> Tile {
         self.tile
+    }
+
+    /// Whether this adapter is Metal. The global-memory attention softmax default
+    /// keys off this; the row-major GEMM family uses the same backend check,
+    /// with `FSP_GEMM_FAMILY` as an override.
+    pub fn is_metal(&self) -> bool {
+        self.metal
     }
 
     pub fn adapter(&self) -> &str {
@@ -1784,17 +2105,34 @@ impl GpuGemm {
         (&self.pipeline, &self.layout)
     }
 
-    /// Selects the faster GEMM pipeline (`v4` 128x128 vs 64x64) and its dispatch grid.
+    /// Selects the GEMM pipeline and its dispatch grid.
     ///
-    /// Uses `v4` whenever `m >= 256`, `n >= 128`, `k % 16 == 0`, `n % 4 == 0`, the 128x128
-    /// grid supplies at least [`V4_MIN_WORKGROUPS`] workgroups, and 128x128 padding stays
-    /// within 10% of 64x64 padding (avoiding small-`m` tile waste such as `m=189`).
+    /// On Metal (or when `FSP_GEMM_FAMILY=row`) the row-major ladder keeps the
+    /// 128x64 `tall` tile for any batch larger than one 64-row tile and the
+    /// 64x64 `small` tile otherwise. Everywhere else the existing `v4`/64x64
+    /// choice is kept:
+    /// `v4` whenever `m >= 256`, `n >= 128`, `k % 16 == 0`, `n % 4 == 0`, the
+    /// 128x128 grid supplies at least [`V4_MIN_WORKGROUPS`] workgroups, and
+    /// 128x128 padding stays within 10% of 64x64 padding (avoiding small-`m` tile
+    /// waste such as `m=189`).
     pub(crate) fn gemm_dispatch(
         &self,
         m: usize,
         n: usize,
         k: usize,
     ) -> (&wgpu::ComputePipeline, u32, u32) {
+        if self.row_major && !self.row_pipelines.is_empty() {
+            let index = self
+                .row_tile_override
+                .and_then(|tile| self.row_tiles.iter().position(|candidate| *candidate == tile))
+                .unwrap_or_else(|| pick_row_tile_index(&self.row_tiles, m, n));
+            let tile = self.row_tiles[index];
+            return (
+                &self.row_pipelines[index],
+                (m as u32).div_ceil(tile.bm),
+                (n as u32).div_ceil(tile.bn),
+            );
+        }
         if !self.tile_override
             && k.is_multiple_of(16)
             && n.is_multiple_of(4)
@@ -2192,5 +2530,48 @@ mod tests {
             }
             assert!(!seen.is_empty(), "{selector:?}");
         }
+    }
+
+    #[test]
+    fn row_tiles_are_256_threads_and_fit_a_16_kib_baseline() {
+        for tile in RowTile::LADDER {
+            tile.validate();
+            assert_eq!(tile.threads(), 256, "{}", tile.label());
+            assert!(tile.storage_bytes() <= 16_384, "{}", tile.label());
+        }
+        // The experimental 192-row tile still has to be a valid 256-thread shape.
+        RowTile::ROW192.validate();
+        assert_eq!(RowTile::SMALL.storage_bytes(), 8_192);
+        assert_eq!(RowTile::TALL.storage_bytes(), 12_288);
+        assert_eq!(RowTile::ROW192.storage_bytes(), 16_384);
+    }
+
+    #[test]
+    fn row_tile_pick_keeps_tall_for_every_real_batch() {
+        let tiles = RowTile::LADDER;
+        // The encoder's real batches: 14 s (179), 15 s (188), 30 s (375),
+        // 120 s (1500), 205 s (2568) — all larger than one 64-row tile, so the
+        // higher-throughput `tall` tile wins even when it pads M by up to 2x.
+        for m in [65, 128, 179, 188, 375, 1500, 2568] {
+            assert_eq!(pick_row_tile_index(&tiles, m, 1024), 0, "m={m}");
+        }
+        // A batch that fits one 64-row tile keeps the small tile.
+        for m in [0, 1, 64] {
+            assert_eq!(pick_row_tile_index(&tiles, m, 1024), 1, "m={m}");
+        }
+    }
+
+    #[test]
+    fn row_tile_shader_matches_the_generic_arithmetic() {
+        let source = gemm_row_wgsl(RowTile::ROW192);
+        assert!(source.contains("const BM: u32 = 192u;"));
+        assert!(source.contains("var<storage, read_write> c: array<f32>;"));
+        assert!(source.contains("var c11 = vec4<f32>(0.0);"));
+        // Same `dot(vec4, vec4)` grouping as gemm.wgsl, so the numbers stay identical.
+        assert!(source.contains(
+            "c0 += vec4<f32>(dot(a0, w0), dot(a0, w1), dot(a0, w2), dot(a0, w3));"
+        ));
+        // Scalar epilogue: 12 rows x 4 columns = 48 stores, no shared transpose.
+        assert_eq!(source.matches("c[off + col] =").count(), 48);
     }
 }
